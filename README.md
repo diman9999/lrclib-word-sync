@@ -10,8 +10,8 @@ Most songs on LRCLIB are timed line by line, and only some have word times. The 
 
 1. Takes the line-synced lyrics of the song from LRCLIB, or your own `.lrc`.
 2. Separates the voice from the music with [Demucs](https://github.com/adefossez/demucs).
-3. Finds every line in the whole song by its words, with the multilingual forced aligner of [torchaudio](https://docs.pytorch.org/audio/stable/tutorials/forced_alignment_for_multilingual_data_tutorial.html) (MMS_FA). The timestamps only hint at the place, so lines that are early, late or shifted are corrected on the way.
-4. Times every word inside its line and writes an [enhanced LRC](https://en.wikipedia.org/wiki/LRC_(file_format)#A2_extension:_word_time_tag) file. A held note lasts as long as the voice does, and a breath becomes a pause.
+3. Finds every word in the whole song at once, listening to the voice and to the full mix together, with the multilingual forced aligner of [torchaudio](https://docs.pytorch.org/audio/stable/tutorials/forced_alignment_for_multilingual_data_tutorial.html) (MMS_FA). The timestamps only hint at the place, so lines that are early, late or shifted are corrected on the way.
+4. Times every word inside its line and writes an [enhanced LRC](https://en.wikipedia.org/wiki/LRC_(file_format)#A2_extension:_word_time_tag) file. A held note lasts as long as the voice does, and a breath becomes a pause. When the band plays on alone for 3 seconds or more, the file says so, and players can show a pause there. If LRCLIB has several different lyrics for the recording, the one that fits the voice best is taken.
 
 **How good is it?** We compared 61 songs, mostly rock and metal, with the word times already on LRCLIB, by how often the voice really starts where a line starts: 67% here, 42% there. It was better on 46 songs, worse on 4 and about equal on 11. That is a measurement by sound, not a promise: always listen before you publish.
 

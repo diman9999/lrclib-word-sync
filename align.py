@@ -3,9 +3,10 @@
 For every song it:
   1. takes the line-synced lyrics from LRCLIB (or a given .lrc);
   2. separates the voice from the music with Demucs;
-  3. finds every line in the whole song by its words with a multilingual forced aligner. The
-     LRC timestamps only hint at the place, so late, early or shifted ones are corrected;
-  4. aligns every word inside its line and writes an enhanced LRC
+  3. finds every word in the whole song at once with a multilingual forced aligner, which
+     listens to the voice and to the full mix together. The LRC timestamps only hint at the
+     place, so late, early or shifted ones are corrected;
+  4. finds out how long every word is held and writes an enhanced LRC
      (`[mm:ss.xx]<mm:ss.xx>word <mm:ss.xx>word<mm:ss.xx>`).
 
   python align.py song.flac                 one song
@@ -69,7 +70,7 @@ def _digest(path: str) -> str:
 
 
 def mix_16k(path: str) -> torch.Tensor:
-    """The full mix at 16 kHz mono: a second opinion where the vocal stem is poor."""
+    """The full mix at 16 kHz mono: it still has what the separation took away from the voice."""
     os.makedirs(CACHE, exist_ok=True)
     cached = os.path.join(CACHE, f"{_digest(path)}.mix16k.flac")
     if os.path.exists(cached):
@@ -118,11 +119,10 @@ def separate_vocals(path: str, model_name: str = "htdemucs") -> torch.Tensor:
 class Aligner:
     def __init__(self) -> None:
         bundle = torchaudio.pipelines.MMS_FA
-        # The star token soaks up sound that is not this line (the tail of the previous line,
-        # backing vocals), so the first and last words are not stretched over it.
+        # The star token soaks up sound that is not in the lyrics (instrumental breaks, backing
+        # vocals), so the words around it are not stretched over it.
         self.model = bundle.get_model(with_star=True).to(DEVICE).eval()
         self.tokenizer = bundle.get_tokenizer()
-        self.align = bundle.get_aligner()
         self.alphabet = set(bundle.get_dict(star=None)) - {"-"}
         self._uroman = None
 
@@ -136,46 +136,13 @@ class Aligner:
         word = word.lower().replace("’", "'")
         return "".join(c for c in word if c in self.alphabet)
 
-    def align_line(self, audio: torch.Tensor, t0: float, t1: float, words: list[str]) -> list[Word] | None:
-        norm = [self.normalize(w) for w in words]
-        keep = [i for i, n in enumerate(norm) if n]
-        if not keep:
-            return None
-        seg = audio[int(t0 * ALIGN_SR): int(t1 * ALIGN_SR)]
-        if seg.numel() < ALIGN_SR // 4:
-            return None
-        with torch.inference_mode():
-            emission, _ = self.model(seg[None].to(DEVICE))
-            tokens = self.tokenizer(["*"] + [norm[i] for i in keep] + ["*"])
-            if sum(len(t) for t in tokens) * 2 > emission.shape[1]:
-                return None  # more letters than the audio can hold: the window is wrong
-            spans = self.align(emission[0], tokens)[1:-1]
-        frame = seg.numel() / emission.shape[1] / ALIGN_SR
-        timed = {}
-        for i, word_spans in zip(keep, spans):
-            timed[i] = Word(
-                words[i],
-                t0 + word_spans[0].start * frame,
-                t0 + word_spans[-1].end * frame,
-                float(np.mean([s.score for s in word_spans])),
-            )
-        # Words with nothing alignable (numbers, symbols) sit between their neighbours.
-        out: list[Word] = []
-        for i, text in enumerate(words):
-            if i in timed:
-                out.append(timed[i])
-            else:
-                prev = out[-1].end if out else t0
-                nxt = next((timed[j].start for j in range(i + 1, len(words)) if j in timed), prev)
-                out.append(Word(text, prev, max(prev, nxt), 0.0))
-        return out
-
-    def emission(self, audio: torch.Tensor, chunk: float = 24.0, context: float = 3.0) -> tuple[torch.Tensor, float]:
+    def emission(self, audio: torch.Tensor, chunk: float = 24.0, context: float = 3.0) -> tuple[np.ndarray, float]:
         """Letter probabilities for a whole song, computed in overlapping chunks."""
         hop = 320  # samples per frame of the acoustic model at 16 kHz
         size, pad = int(chunk * ALIGN_SR) // hop * hop, int(context * ALIGN_SR) // hop * hop
         parts = []
-        with torch.inference_mode():
+        # Half precision is about 4 times faster on a graphics card and finds the same letters.
+        with torch.inference_mode(), torch.autocast("cuda", torch.float16, enabled=DEVICE == "cuda"):
             for a in range(0, len(audio), size):
                 lo, hi = max(0, a - pad), min(len(audio), a + size + pad)
                 seg = audio[lo:hi]
@@ -183,46 +150,92 @@ class Aligner:
                     break
                 em, _ = self.model(seg[None].to(DEVICE))
                 skip = (a - lo) // hop
-                parts.append(em[0, skip: skip + size // hop])
-        return torch.cat(parts), hop / ALIGN_SR
+                parts.append(em[0, skip: skip + size // hop].float().cpu())
+        return torch.cat(parts).numpy(), hop / ALIGN_SR
 
     def align_song(
-        self, emission: torch.Tensor, frame: float, lines: list[list[str]],
-        expected: list[tuple[float, float]] | None = None,
-    ) -> list[tuple[float, float] | None]:
-        """Finds every line in the whole song from its words: (start, score) per line.
+        self, logp: np.ndarray, frame: float, lines: list[list[str]],
+        expected: list[tuple[float, float]] | None = None, silent: np.ndarray | None = None,
+    ) -> list[list[Word] | None]:
+        """Finds every word of the lyrics in the whole song; None for lines without letters.
 
-        Lines keep their order, and a star token between them absorbs instrumental breaks and
-        singing that is missing from the lyrics. With `expected` (start, price) pairs, a line
-        pays that price per second for beginning away from its place, so a repeated chorus cannot swap with another one.
+        Words keep their order, and a star token between lines absorbs instrumental breaks and
+        singing that is missing from the lyrics. A word the model cannot spell, such as a
+        number, is a star too: it is sung somewhere between its neighbours. With `expected`
+        (start, price) pairs, a line pays that price per second for beginning away from its
+        place, so a repeated chorus cannot swap with another one. In `silent` frames nobody
+        sings: letters hardly fit there, and a line does not stretch across them either.
         """
-        words, owner = ["*"], [None]
+        out: list[list[Word] | None] = [None] * len(lines)
+        spelled, owner = ["*"], [None]  # owner: (line, word) of every spelled word
         for i, line in enumerate(lines):
-            norm = [n for n in map(self.normalize, line) if n]
-            words += norm + (["*"] if norm else [])
-            owner += [i] * len(norm) + ([None] if norm else [])
-        spelled = self.tokenizer(words)
-        tokens = np.array([c for word in spelled for c in word])
-        token_line = [i for i, word in zip(owner, spelled) for _ in word]
-        out: list[tuple[float, float] | None] = [None] * len(lines)
-        logp = emission.float().cpu().numpy()
-        if len(words) < 2 or len(tokens) * 1.5 > len(logp):
-            return out
-        entry = {}
-        for k, i in enumerate(token_line):
-            if i is not None and i not in entry:
-                entry[i] = k
+            norm = [self.normalize(word) for word in line]
+            if not any(norm):
+                continue
+            out[i] = []
+            for j, letters in enumerate(norm):
+                if letters or spelled[-1] != "*":  # two stars in a row could not be told apart
+                    spelled.append(letters or "*")
+                    owner.append((i, j))
+            if spelled[-1] != "*":
+                spelled.append("*")
+                owner.append(None)
+        by_word = self.tokenizer(spelled)
+        tokens = np.array([c for word in by_word for c in word])
+        if len(by_word) < 2 or len(tokens) * 1.5 > len(logp):
+            return [None] * len(lines)
+        ends = np.cumsum([len(word) for word in by_word])
+        begins = ends - [len(word) for word in by_word]
+        entry: dict[int, int] = {}
+        for place, k in zip(owner, begins):
+            if place:
+                entry.setdefault(place[0], int(k))
         cost = None
         if expected is not None:
-            firsts = np.array(list(entry.values()))
             centers, prices = np.array([expected[i] for i in entry]).T
-            cost = (firsts, centers, prices)
-        path = ctc_path(logp, tokens, frame, cost)
-        for i, k in entry.items():
-            last = max(q for q in range(k, len(tokens)) if token_line[q] == i)
-            probs = [np.exp(logp[path[q], tokens[q]]).mean() for q in range(k, last + 1)]
-            out[i] = (path[k][0] * frame, float(np.mean(probs)))
+            cost = (np.array(list(entry.values())), centers, prices)
+        inside = np.zeros(2 * len(tokens) + 1)  # the gaps between the letters of one line
+        if silent is not None:
+            logp = logp.copy()
+            logp[silent, :-1] = np.maximum(logp[silent, :-1], UNLIKELY)
+            logp[silent, 1:-1] -= SILENT_LETTER
+            line_of = np.repeat([place[0] if place else -1 for place in owner], [len(word) for word in by_word])
+            inside[2:-1:2] = np.where((line_of[1:] == line_of[:-1]) & (line_of[1:] >= 0), SILENT_GAP, 0)
+        path = ctc_path(logp, tokens, frame, cost, silent, inside)
+        found = {}
+        for place, letters, a, b in zip(owner, spelled, begins, ends):
+            if place:
+                score = 0.0 if letters == "*" else float(
+                    np.mean([np.exp(logp[path[q], tokens[q]]).mean() for q in range(a, b)]))
+                found[place] = Word("", path[a][0] * frame, (path[b - 1][-1] + 1) * frame, score)
+        for i, line in enumerate(lines):
+            if out[i] is None:
+                continue
+            for j, text in enumerate(line):
+                word = found.get((i, j))
+                if word is None:  # sits between its neighbours
+                    after = next((found[i, k].start for k in range(j + 1, len(line)) if (i, k) in found), None)
+                    at = out[i][-1].end if out[i] else after
+                    word = Word("", at, max(at, after if after is not None else at), 0.0)
+                word.text = text
+                out[i].append(word)
         return out
+
+
+# Singing often sounds nothing like the letters to a model trained on speech. No single moment
+# may weigh more than this, or one odd sound pushes a whole line away from its place.
+UNLIKELY = -7.0
+SILENT_LETTER = 6.0  # price of a letter where the voice is silent
+SILENT_GAP = 0.15  # price per frame of a silence in the middle of a line
+MIX_SHARE = 0.4  # how much the full mix counts beside the separated voice
+
+
+def listen_to_both(voice: np.ndarray, mix: np.ndarray) -> np.ndarray:
+    n = min(len(voice), len(mix))
+    both = np.log(np.maximum((1 - MIX_SHARE) * np.exp(voice[:n]) + MIX_SHARE * np.exp(mix[:n]), 1e-7))
+    both = np.maximum(both, UNLIKELY)
+    both[:, -1] = 0.0  # the star fits any sound
+    return both
 
 
 # How much a line pays per second of starting away from its expected place, beyond a free
@@ -234,12 +247,14 @@ PLACE_MAX = 9.0  # seconds; further than this a line may not start at all
 
 
 def ctc_path(
-    logp: np.ndarray, tokens: np.ndarray, frame: float, places: tuple[np.ndarray, np.ndarray, np.ndarray] | None
+    logp: np.ndarray, tokens: np.ndarray, frame: float, places: tuple[np.ndarray, np.ndarray, np.ndarray] | None,
+    silent: np.ndarray | None = None, silent_price: np.ndarray | None = None,
 ) -> list[np.ndarray]:
     """Best CTC path of `tokens` through `logp`: the frames each token occupies.
 
     `places` holds token indexes that start a line, the seconds they are expected at
-    and the price per second of being elsewhere.
+    and the price per second of being elsewhere. `silent_price` is what every state (blank,
+    token, blank, ...) pays in each of the `silent` frames.
     """
     n, blank = len(tokens), 0
     states = np.full(2 * n + 1, blank)
@@ -268,6 +283,8 @@ def ctc_path(
         jump = two > best
         step[jump] = 2
         score = np.where(jump, two, best) + logp[t, states]
+        if silent is not None and silent[t]:
+            score -= silent_price
         back[t] = step
     state = 2 * n if score[-1] >= score[-2] else 2 * n - 1
     if not np.isfinite(score[state]):
@@ -288,9 +305,9 @@ def expected_starts(labels: list[float], by_voice: list, by_mix: list) -> list[t
     Returns (start, price of leaving it) per line.
     """
     anchors = [
-        (i, v[0] - labels[i])
+        (i, v[0].start - labels[i])
         for i, (v, m) in enumerate(zip(by_voice, by_mix))
-        if v and m and abs(v[0] - m[0]) < 0.4
+        if v and m and abs(v[0].start - m[0].start) < 0.4
     ]
     if len(anchors) < 4:
         return [(start, PRICE_LOOSE) for start in labels]
@@ -319,27 +336,46 @@ def expected_starts(labels: list[float], by_voice: list, by_mix: list) -> list[t
     return out
 
 
-def find_lines(
+CLEAR = 0.2  # score of a line that is heard clearly
+
+
+def pulled_by_clear(
+    labels: list[float], found: list[list[Word] | None], expected: list[tuple[float, float]]
+) -> list[tuple[float, float]]:
+    """Lines that are heard clearly show how far off the timestamps of the others near them are."""
+    clear = [(labels[i], line[0].start - labels[i]) for i, line in enumerate(found) if line and mean_score(line) >= CLEAR]
+    if len(clear) < 4:
+        return expected
+    out = []
+    for start in labels:
+        shifts = np.array([shift for _, shift in sorted(clear, key=lambda c: abs(c[0] - start))[:6]])
+        middle = float(np.median(shifts))
+        spread = float(np.median(np.abs(shifts - middle)))
+        trust = float(np.clip((1.0 - spread) / 0.7, 0, 1))
+        out.append((start + middle, PRICE_LOOSE + (PRICE_TIGHT - PRICE_LOOSE) * trust))
+    return out
+
+
+def find_words(
     aligner: "Aligner", vocals: torch.Tensor, mix: torch.Tensor, lines: list[Line]
-) -> list[tuple[float, float, bool]]:
-    """(start found by ear, corrected LRC start, whether neighbours confirm the latter) per line."""
-    words = [l.text.split() for l in lines]
-    labels = [l.start for l in lines]
-    voice_em, frame = aligner.emission(vocals)
-    mix_em, _ = aligner.emission(mix)
+) -> tuple[list[list[Word] | None], list[tuple[float, float]]]:
+    """The words of every line, and (corrected LRC start, price of leaving it) per line."""
+    texts = [line.text.split() for line in lines]
+    labels = [line.start for line in lines]
+    voice, frame = aligner.emission(vocals)
+    full, _ = aligner.emission(mix)
     expected = expected_starts(
-        labels, aligner.align_song(voice_em, frame, words), aligner.align_song(mix_em, frame, words)
+        labels, aligner.align_song(voice, frame, texts), aligner.align_song(full, frame, texts)
     )
+    both = listen_to_both(voice, full)
+    silent = silent_frames(vocal_envelope(vocals), len(both), frame)
     try:
-        found = aligner.align_song(voice_em, frame, words, expected)
+        found = aligner.align_song(both, frame, texts, expected, silent)
+        expected = pulled_by_clear(labels, found, expected)
+        found = aligner.align_song(both, frame, texts, expected, silent)
     except ValueError:  # more lyrics than the song can hold
         found = [None] * len(lines)
-    out, floor = [], 0.0
-    for f, (start, price) in zip(found, expected):
-        by_ear = max(floor, f[0] if f else start)
-        floor = by_ear
-        out.append((by_ear, max(0.0, start), price > PRICE_LOOSE))
-    return out
+    return found, expected
 
 
 def vocal_envelope(audio: torch.Tensor, hop: float = 0.02) -> np.ndarray:
@@ -348,40 +384,66 @@ def vocal_envelope(audio: torch.Tensor, hop: float = 0.02) -> np.ndarray:
     return frames.pow(2).mean(1).sqrt().numpy()
 
 
-def held_until(env: np.ndarray, start: float, limit: float, hop: float = 0.02) -> float:
-    """How long the singer keeps sounding after `start`, up to `limit` (seconds)."""
-    a, b = int(start / hop), int(limit / hop)
-    if a >= len(env) or a >= b:
-        return start
-    window = env[max(0, a - 15): min(len(env), b)]
-    if not len(window):
-        return start
-    threshold = max(np.percentile(window, 90) * 0.18, 1e-4)
-    i = a
-    quiet = 0
-    while i < min(b, len(env)):
-        quiet = quiet + 1 if env[i] < threshold else 0
-        if quiet >= 4:  # 80 ms of silence ends the note
-            return (i - quiet + 1) * hop
-        i += 1
-    return i * hop
+def silent_frames(env: np.ndarray, count: int, frame: float, hop: float = 0.02) -> np.ndarray:
+    """Which of `count` frames of the acoustic model lie in a silence of the voice of 0.3 s or more."""
+    quiet = env < np.percentile(env, 95) * 0.04
+    edges = np.flatnonzero(np.diff(np.concatenate([[False], quiet, [False]]).astype(np.int8)))
+    long = np.zeros(len(env), bool)
+    for a, b in zip(edges[::2], edges[1::2]):
+        if (b - a) * hop >= 0.3:
+            long[a + 3: b - 3] = True  # the edges may still belong to a word
+    at = np.minimum((np.arange(count) * frame / hop).astype(int), len(env) - 1)
+    return long[at]
 
 
-def plausible(words: list[Word], line_start: float, next_start: float) -> bool:
-    """Does an alignment look like the line being sung, whatever the model's confidence?
+def singing_level(vocals: torch.Tensor, mix: torch.Tensor, hop: float = 0.02) -> np.ndarray:
+    """How loud the singer is, every 20 ms, with as little of the guitars as possible.
 
-    The aligner was trained on speech, so its scores on singing are low even when the
-    timing is right. Wrong alignments have a shape instead: the line starts far from its
-    LRC timestamp, runs into the next line, or its words are squeezed into a blip.
+    Instruments leak into the separated voice. Two things tell them apart: a singer is loud
+    between 500 Hz and 4 kHz, and what leaked is only a small share of the same sound in the mix.
     """
-    first, last = words[0].start, words[-1].start
-    if not (line_start - 0.7 <= first <= line_start + 0.9):
+    n, step = 1024, int(hop * ALIGN_SR)
+    size = min(len(vocals), len(mix))
+    window = torch.hann_window(n)
+
+    def band(audio: torch.Tensor, low: int, high: int) -> torch.Tensor:
+        spectrum = torch.stft(audio[:size], n, step, window=window, return_complex=True).abs()
+        return spectrum[low * n // ALIGN_SR: high * n // ALIGN_SR].pow(2).mean(0).sqrt()
+
+    share = band(vocals, 150, 4000) / (band(mix, 150, 4000) + 1e-6)
+    return (band(vocals, 500, 4000) * share.clamp(0, 1.2)).numpy()
+
+
+def held_until(level: np.ndarray, word: Word, limit: float, hop: float = 0.02) -> float:
+    """How long the singer holds `word` after its last letter, up to `limit` (seconds).
+
+    The word is over when the voice stays below 40% of what it was in the word for 0.12 s.
+    """
+    a, letters, b = int(word.start / hop), int(word.end / hop), min(int(limit / hop), len(level))
+    if letters >= b:
+        return word.end
+    smooth = np.convolve(level[a:b], np.ones(3) / 3, "same")
+    threshold = max(0.4 * np.percentile(smooth[: max(5, letters - a + 1)], 80), 1e-6)
+    quiet = 0
+    for i in range(letters - a, len(smooth)):
+        quiet = quiet + 1 if smooth[i] < threshold else 0
+        if quiet >= 6:
+            return max(word.end, (a + i - quiet + 1) * hop)
+    return b * hop
+
+
+BREAK = 3.0  # seconds without singing that are worth showing as a pause
+
+
+def plausible(words: list[Word], min_score: float) -> bool:
+    """Is this the line being sung, or were its words squeezed into a blip or put on noise?
+
+    The model was trained on speech, so its scores on singing are low even when the timing is
+    right: only the very lowest mean something.
+    """
+    if mean_score(words) < min_score:
         return False
-    if last >= next_start:
-        return False
-    if len(words) > 1 and last - first < 0.09 * (len(words) - 1):
-        return False
-    return True
+    return words[-1].start - words[0].start >= 0.09 * (len(words) - 1)
 
 
 def mean_score(words: list[Word]) -> float:
@@ -389,72 +451,71 @@ def mean_score(words: list[Word]) -> float:
     return float(np.mean(scored)) if scored else 0.0
 
 
+def best_text(audio_path: str, texts: list[list[Line]], model_name: str, aligner: Aligner) -> int:
+    """Which of several lyrics is the one sung here. Live and radio versions differ in words.
+
+    Every letter that is heard speaks for a text, every letter that is not speaks against it.
+    """
+    if len(texts) < 2:
+        return 0
+    voice, frame = aligner.emission(separate_vocals(audio_path, model_name))
+    full, _ = aligner.emission(mix_16k(audio_path))
+    both = listen_to_both(voice, full)
+    fits = []
+    for lines in texts:
+        found = aligner.align_song(both, frame, [line.text.split() for line in lines])
+        fits.append(sum((w.score - 0.05) * len(aligner.normalize(w.text)) for words in found if words for w in words))
+    best = int(np.argmax(fits))
+    return best if fits[best] > fits[0] + 0.02 * abs(fits[0]) else 0
+
+
 def align_track(audio_path: str, lines: list[Line], min_score: float, model_name: str, aligner: Aligner) -> tuple[str, dict]:
     vocals = separate_vocals(audio_path, model_name)
     mix = mix_16k(audio_path)
     duration = len(vocals) / ALIGN_SR
     env = vocal_envelope(vocals)
+    level = singing_level(vocals, mix)
     out_rows: list[tuple[float, str]] = []
-    stats = {"lines": 0, "word_synced": 0, "fallback": 0, "retried": 0, "scores": [], "moved": 0, "voiced": 0.0}
-    places = find_lines(aligner, vocals, mix, lines)
+    stats = {"lines": 0, "word_synced": 0, "moved": 0, "voiced": 0.0, "confirmed": 0.0}
+    found, expected = find_words(aligner, vocals, mix, lines)
+    starts = [max(0.0, words[0].start if words else label) for words, (label, _) in zip(found, expected)]
     loud = env > max(np.percentile(env, 95) * 0.06, 1e-4)
     inside = []
-    stats["confirmed"] = float(np.mean([ok for _, _, ok in places])) if places else 0.0
-    stats["moved"] = sum(abs(ear - line.start) > 0.5 for (ear, _, _), line in zip(places, lines) if line.text)
+    if lines:
+        stats["confirmed"] = float(np.mean([price > PRICE_LOOSE for _, price in expected]))
+    stats["moved"] = sum(abs(start - line.start) > 0.5 for start, line in zip(starts, lines) if line.text)
 
-    prev_end = 0.0
+    prev_end, timed = 0.0, False  # where the line before ends, and whether that was heard
     for i, line in enumerate(lines):
-        ear, label, confirmed = places[i]
-        nxt = next((e for (e, _, _), l in zip(places[i + 1:], lines[i + 1:]) if l.text and e > ear), duration)
-        words = line.text.split()
-        if not words:
-            out_rows.append((max(ear, prev_end), ""))
+        if not line.text.split():
+            # A pause begins when the singer stops, not when somebody pressed a key.
+            if not (out_rows and not out_rows[-1][1]):
+                out_rows.append((prev_end if timed else max(starts[i], prev_end), ""))
             continue
         stats["lines"] += 1
-        # The place found by ear first; the corrected timestamp when the two disagree.
-        # The vocal stem first; a wider window and the full mix only when that looks wrong.
-        best = None
-        tries = 0
-        for start in [ear] + ([label] if abs(label - ear) > 0.6 else []):
-            after = nxt if nxt > start + 0.3 else min(duration, start + 6.0)
-            t0 = max(0.0, start - 0.6, prev_end)
-            t1 = min(duration, after + 0.3, start + max(6.0, 0.9 * len(words) + 4.0))
-            wide = (max(0.0, start - 1.2, prev_end), min(duration, after + 0.8, t1 + 2.0))
-            for n, (audio, a, b) in enumerate([(vocals, t0, t1), (vocals, *wide), (mix, t0, t1)]):
-                tries += 1
-                try:
-                    cand = aligner.align_line(audio, a, b, words) if b > a else None
-                except Exception as exc:  # a broken line must not lose the whole song
-                    print(f"  ! line {i}: {exc}", file=sys.stderr)
-                    cand = None
-                if cand and plausible(cand, start, after) and mean_score(cand) >= min_score:
-                    if best is None or mean_score(cand) > mean_score(best):
-                        best = cand
-                    if n == 0:
-                        break
-        stats["retried"] += tries > 1
-        aligned = best
-        if not aligned:
-            stats["fallback"] += 1
-            out_rows.append((max(prev_end, label if confirmed else ear), line.text))
+        nxt = next((s for s, l in zip(starts[i + 1:], lines[i + 1:]) if l.text and s > starts[i]), duration)
+        aligned = found[i]
+        if not aligned or not plausible(aligned, min_score):
+            label, price = expected[i]
+            timed = False
+            out_rows.append((max(prev_end, label if price > PRICE_LOOSE else starts[i]), line.text))
             continue
         stats["word_synced"] += 1
-        stats["scores"].append(mean_score(aligned))
 
         # A word lasts while it is still sounding; a breath before the next word is a pause,
         # so the fill waits there instead of crawling through the silence.
         for a, b in zip(aligned, aligned[1:]):
             b.start = max(b.start, a.start)
-            sounding = max(a.end, held_until(env, a.end, b.start))
+            sounding = max(a.end, held_until(level, a, b.start))
             a.end = sounding if b.start - sounding > 0.2 else b.start
         last = aligned[-1]
-        last.end = min(max(held_until(env, last.end, nxt - 0.05), last.end), max(last.end, nxt - 0.05))
+        last.end = min(held_until(level, last, nxt - 0.05), max(last.end, nxt - 0.05))
         # Nothing may run into the next line: it lights up at its own start.
         limit = max(nxt - 0.05, aligned[-1].start + 0.2)
         for w in aligned:
             w.start = min(w.start, limit)
             w.end = min(max(w.end, w.start + 0.08), limit)
-        prev_end = last.end
+        prev_end, timed = last.end, True
         for w in aligned:
             inside.append(loud[int(w.start / 0.02): max(int(w.end / 0.02), int(w.start / 0.02) + 1)])
         parts = []
@@ -467,6 +528,9 @@ def align_track(audio_path: str, lines: list[Line], min_score: float, model_name
             else:
                 parts.append(" ")
         out_rows.append((aligned[0].start, "".join(parts)))
+        # The band plays on alone: players show a pause instead of a line that is already over.
+        if nxt - last.end >= BREAK:
+            out_rows.append((last.end, ""))
     stats["voiced"] = float(np.mean(np.concatenate(inside))) if inside else 0.0
     # A pause or a line without word times never lights up after the line that follows it.
     for i in range(len(out_rows) - 2, -1, -1):
@@ -510,7 +574,7 @@ def main() -> None:
     ap.add_argument("--album", help="if the file has no tags")
     ap.add_argument("--redo", action="store_true", help="also songs that have an .lrc from an earlier run")
     ap.add_argument("--force", action="store_true", help="with --redo: also files you edited by hand")
-    ap.add_argument("--min-score", type=float, default=0.02, help="below this a line keeps only its own time")
+    ap.add_argument("--min-score", type=float, default=0.01, help="below this a line keeps only its own time")
     ap.add_argument("--model", default="htdemucs", help="htdemucs (fast) or htdemucs_ft (cleaner voice, about 4 times slower)")
     args = ap.parse_args()
     # Not every console can print all characters of song titles.
@@ -541,16 +605,17 @@ def main() -> None:
                     continue
             if args.lrc:
                 with open(args.lrc, encoding="utf-8") as fh:
-                    raw = fh.read()
+                    raws = [fh.read()]
             else:
-                record = lrclib.find(song)
-                if not record:
+                raws = lrclib.synced_lyrics(song)
+                if not raws:
                     print(f"- {label}: no line-synced lyrics on LRCLIB, skipped")
                     continue
-                raw = record["syncedLyrics"]
             began = time.time()
             aligner = aligner or Aligner()
-            lines = [Line(line.start_ms / 1000, line.text) for line in lrc.parse(raw)]
+            texts = [[Line(line.start_ms / 1000, line.text) for line in lrc.parse(raw)] for raw in raws]
+            chosen = best_text(path, texts, args.model, aligner)
+            lines = texts[chosen]
             body, stats = align_track(path, lines, args.min_score, args.model, aligner)
         except Exception as exc:  # one bad file must not stop the rest
             print(f"- {label}: failed ({exc})", flush=True)
@@ -560,6 +625,7 @@ def main() -> None:
         print(
             f"- {label}: {stats['word_synced']} of {stats['lines']} lines have word times, {stats['moved']} moved, "
             f"voice under {stats['voiced']:.0%} of the words, {time.time() - began:.0f} s"
+            + (f", took text {chosen + 1} of {len(texts)} on LRCLIB: it fits the voice best" if chosen else "")
             + ("" if stats["confirmed"] >= 0.5 else "  <- the timestamps could not be confirmed, check this one carefully"),
             flush=True,
         )

@@ -57,6 +57,22 @@ def find(song: Song) -> dict | None:
     return min(near, key=lambda item: abs(item["duration"] - song.duration), default=None)
 
 
+def synced_lyrics(song: Song, most: int = 6) -> list[str]:
+    """The different line-synced lyrics LRCLIB has for this recording, the closest match first."""
+    first = find(song)
+    near = [
+        item for item in ask("search", {"artist_name": song.artist, "track_name": song.title}) or []
+        if item.get("syncedLyrics") and same(song.title, item.get("trackName")) and same(song.artist, item.get("artistName"))
+        and abs(float(item.get("duration") or 0) - song.duration) <= SAME_RECORDING
+    ]
+    found: dict[str, str] = {}
+    for item in ([first] if first else []) + near:
+        words = re.sub(r"[\W_]+", " ", re.sub(r"\[[\d:.]+\]|<[\d:.]+>", "", item["syncedLyrics"])).lower().strip()
+        if words:
+            found.setdefault(words, item["syncedLyrics"])
+    return list(found.values())[:most]
+
+
 def _search(prefix: str, target: bytes, first: int, step: int, found) -> None:
     base = hashlib.sha256(prefix.encode())
     nonce = first
