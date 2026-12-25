@@ -1,0 +1,7 @@
+# torchaudio 2.7 is the version these tools are tested with; later ones drop parts they need.
+torch==2.7.1
+torchaudio==2.7.1
+demucs==4.1.0
+numpy
+soundfile>=0.12
+uroman
