@@ -44,7 +44,18 @@ def same(ours: str, theirs: str | None) -> bool:
 
 
 def find(song: Song) -> dict | None:
-    """The LRCLIB record of this recording that has line-synced lyrics."""
+    """The LRCLIB record of this recording that has line-synced lyrics, as new as LRCLIB tells."""
+    record = _find(song)
+    if record and not record.get("hasWordSync"):
+        # LRCLIB repeats its answers for up to a day. By number a record is asked for less often,
+        # so that answer is usually newer, but not always: it can be a repeated one as well.
+        newest = ask(f"get/{record['id']}")
+        if newest and newest.get("syncedLyrics"):
+            return newest
+    return record
+
+
+def _find(song: Song) -> dict | None:
     names = {"artist_name": song.artist, "track_name": song.title}
     exact = ask("get", {**names, "duration": round(song.duration)})
     if exact and exact.get("syncedLyrics"):

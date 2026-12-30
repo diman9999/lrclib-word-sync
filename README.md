@@ -59,6 +59,23 @@ Read the line it prints for each song:
 
 Growls, very fast rap, choirs and "oh-oh" are the hardest. `--model htdemucs_ft --redo` separates the voice more cleanly, but takes about 4 times as long.
 
+## A whole Navidrome library
+
+`navidrome.py` works through the songs on a [Navidrome](https://www.navidrome.org) server while you don't need the computer.
+
+```
+python navidrome.py login
+python navidrome.py run --limit 5
+python navidrome.py run
+python navidrome.py status
+```
+
+It asks LRCLIB first and downloads only songs that have line times but no word times, one at a time, and deletes each one afterwards. **Close the window or press Ctrl+C to stop; the next run goes on from there.** `--hours 6` stops by itself. Other programs go first, and the computer does not fall asleep meanwhile.
+
+The results are in `server-lyrics/`: `ready/` for songs where text, length and line times agree with LRCLIB, and `check/` for the others, with the reason in `journal.jsonl`. Nothing is changed on the server and nothing is published.
+
+Use a separate Navidrome user without admin rights. On Windows the password is kept in the Credential Manager; elsewhere set `NAVIDROME_URL`, `NAVIDROME_USER` and `NAVIDROME_PASSWORD`.
+
 ## 2. Listen and correct
 
 Put the `.lrc` next to the song under the same name and play it in a player that shows word times. Navidrome passes them on to its apps.
@@ -114,7 +131,7 @@ If you improve the timing or know a better model for singing, please open a pull
 
 ## Privacy
 
-Your music stays on your computer. `align.py` sends LRCLIB the artist, title and length of a song to find its lyrics. `publish.py` sends the lyrics with their times and the artist, title, album and length of the song, and only after you answer "yes".
+Your music stays on your computer. `navidrome.py` talks to your own server and, like `align.py`, to LRCLIB. `align.py` sends LRCLIB the artist, title and length of a song to find its lyrics. `publish.py` sends the lyrics with their times and the artist, title, album and length of the song, and only after you answer "yes".
 
 ## License
 
