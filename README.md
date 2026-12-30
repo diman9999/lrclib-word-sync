@@ -88,6 +88,30 @@ No account is needed. LRCLIB asks your computer to solve a small puzzle instead,
 
 `publish.py` also refuses files where less than 80% of the lines have word times, or where the times go backwards or run into the next line.
 
+## Measure a change
+
+`benchmark.py` compares the word times with times set by hand, on the 79 songs of the open [JamendoLyrics](https://huggingface.co/datasets/jamendolyrics/jamendolyrics) dataset (about 400 MB; every song has its own Creative Commons license).
+
+```
+hf download jamendolyrics/jamendolyrics --repo-type dataset --local-dir jamendolyrics
+python benchmark.py jamendolyrics
+```
+
+It takes about 20 to 40 minutes on an RTX 3070 the first time and is faster after that; `--language en` measures only the English songs. The results now, as an average over the songs:
+
+| | Average error | Median error | Within 0.1 s | Within 0.3 s | Words with a time |
+|---|---|---|---|---|---|
+| With line times as a hint, like `align.py` | 0.08 s | 0.04 s | 88% | 95% | 98% |
+| With the text alone | 0.42 s | 0.04 s | 87% | 94% | 100% |
+
+- The hints are the true line starts, made inexact on purpose: up to 0.5 s for the whole song and about 0.25 s for every line. Real timestamps can be worse.
+- Words without a time count as misses in the shares, but not in the errors.
+- One song that goes wrong completely makes up more than half of the 0.42 s.
+- For comparison, the best system in [the paper that came with the dataset](https://arxiv.org/abs/2306.07744) reports 0.18 s and 94% within 0.3 s, without hints. Compare it with the second row only.
+- The dataset has English, German, Spanish and French songs. It says nothing about other languages, and little about metal.
+
+If you improve the timing or know a better model for singing, please open a pull request with the results before and after.
+
 ## Privacy
 
 Your music stays on your computer. `align.py` sends LRCLIB the artist, title and length of a song to find its lyrics. `publish.py` sends the lyrics with their times and the artist, title, album and length of the song, and only after you answer "yes".
