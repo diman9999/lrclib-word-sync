@@ -74,7 +74,7 @@ It asks LRCLIB first and downloads only songs that have line times but no word t
 
 The results are in `server-lyrics/`: `ready/` for songs where text, length and line times agree with LRCLIB, and `check/` for the others, with the reason in `journal.jsonl`. Nothing is changed on the server and nothing is published.
 
-Use a separate Navidrome user without admin rights. On Windows the password is kept in the Credential Manager; elsewhere set `NAVIDROME_URL`, `NAVIDROME_USER` and `NAVIDROME_PASSWORD`.
+Use a separate Navidrome user without admin rights. On Windows the password is kept in the Credential Manager; elsewhere set `NAVIDROME_URL`, `NAVIDROME_USER` and `NAVIDROME_PASSWORD`. The address can be that of Navidrome or of the Soulbeet in front of it; over `http` only at home or through Tailscale.
 
 ## 2. Listen and correct
 

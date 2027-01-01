@@ -102,6 +102,20 @@ class Working(unittest.TestCase):
         self.run_it()
         self.assertFalse([url for url in self.fake.urls if USER in url or "t=" in url.replace("artist", "")])
 
+    def test_the_address_of_soulbeet_works_too(self):
+        login = {"url": self.fake.url, "user": USER, "password": PASSWORD}
+        self.assertEqual(navidrome.reach(login), login)
+        self.fake.soulbeet = True
+        through = navidrome.reach(login)
+        self.assertEqual(through["url"], self.fake.url + "/api/navidrome-proxy")
+        self.assertEqual(navidrome.reach(through), through)
+        with self.assertRaisesRegex(navidrome.ServerError, "Wrong username"):
+            navidrome.reach({**login, "password": "x"})
+        self.server = navidrome.Server(through)
+        self.assertEqual(self.run_it()["a"], "ready")
+        self.assertEqual(self.fake.downloads, ["a", "d", "e"])
+        self.assertFalse([url for url in self.fake.urls if "not+a+real" in url or "not%20a" in url])
+
     def test_a_wrong_password_is_an_error(self):
         with self.assertRaisesRegex(navidrome.ServerError, "Wrong username"):
             navidrome.Server({"url": self.fake.url, "user": USER, "password": "x"}).ask("ping")
@@ -131,9 +145,9 @@ class Sorting(unittest.TestCase):
         self.assertEqual(navidrome.clean_url("music.example.com/"), "https://music.example.com")
         self.assertEqual(navidrome.clean_url("https://a.example.com/app/#/album?x=1"), "https://a.example.com")
         self.assertEqual(navidrome.clean_url("https://a.example.com/music/"), "https://a.example.com/music")
-        for url in ("http://192.168.1.5:4533", "http://nas:4533", "http://100.100.1.2:4533"):
+        for url in ("http://192.168.1.5:4533", "http://nas:4533", "http://100.100.1.2:4533", "http://nas.some-name.ts.net:4533"):
             self.assertEqual(navidrome.clean_url(url), url)
-        for url in ("http://music.example.com", "http://8.8.8.8", "ftp://nas", "https://"):
+        for url in ("http://music.example.com", "http://8.8.8.8", "http://ts.net.example.com", "ftp://nas", "https://"):
             with self.assertRaises(navidrome.ServerError):
                 navidrome.clean_url(url)
 

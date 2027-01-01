@@ -45,6 +45,7 @@ WORK = os.path.join(tempfile.gettempdir(), "lrclib-word-sync")
 CREDENTIAL = "lrclib-word-sync/navidrome"
 READABLE = {"flac", "mp3", "ogg", "opus", "wav"}  # others are converted by the server
 PAGE = 500
+VIA_SOULBEET = "/api/navidrome-proxy"  # where Soulbeet passes requests on to its Navidrome
 LONGEST = 15 * 60  # seconds; longer ones are mixes and concerts
 
 
@@ -141,7 +142,7 @@ def load_login(name: str = CREDENTIAL) -> dict | None:
 
 
 def at_home(host: str) -> bool:
-    if host == "localhost" or host.endswith((".local", ".lan", ".home.arpa")) or "." not in host and ":" not in host:
+    if host == "localhost" or host.endswith((".local", ".lan", ".home.arpa", ".ts.net")) or "." not in host and ":" not in host:
         return True
     try:
         address = ipaddress.ip_address(host)
@@ -182,11 +183,15 @@ class Server:
         self.url, self.user, self._password = clean_url(login["url"]), login["user"], login["password"]
 
     def _open(self, call: str, timeout: float, **params):
-        """The login travels in the body, so that it does not end up in the logs of a server."""
+        """The login travels in the body, so that it does not end up in the logs of a server.
+        Soulbeet takes it only in the address, as its own players send it: the password is hashed there too."""
         salt = secrets.token_hex(8)
         token = hashlib.md5((self._password + salt).encode("utf-8")).hexdigest()  # what Subsonic asks for
         fields = {"u": self.user, "t": token, "s": salt, "v": "1.16.1", "c": "lrclib-word-sync", "f": "json", **params}
-        request = urllib.request.Request(f"{self.url}/rest/{call}", data=urllib.parse.urlencode(fields).encode(),
+        url, data = f"{self.url}/rest/{call}", urllib.parse.urlencode(fields)
+        if self.url.endswith(VIA_SOULBEET):
+            url, data = f"{url}?{data}", None
+        request = urllib.request.Request(url, data=data.encode() if data else None,
                                          headers={**lrclib.HEADERS, "Accept": "*/*"})  # says who is asking
         return urllib.request.urlopen(request, timeout=timeout)
 
@@ -224,6 +229,19 @@ class Server:
                 raise ServerError("the server does not give out this song")
             shutil.copyfileobj(resp, fh)
         return path
+
+
+def reach(login: dict) -> dict:
+    """The login with the address that answers: that of Navidrome, or of the Soulbeet in front of it."""
+    try:
+        Server(login).ask("ping")
+        return login
+    except urllib.error.HTTPError as exc:
+        if exc.code != 405 or login["url"].endswith(VIA_SOULBEET):
+            raise
+    through = {**login, "url": login["url"] + VIA_SOULBEET}  # 405 is how Soulbeet answers here
+    Server(through).ask("ping")
+    return through
 
 
 # ---------------------------------------------------------------- journal
@@ -453,7 +471,7 @@ def main() -> None:
             login = {"url": url, "user": input("User: ").strip(),
                      "password": read_password("Password (a star for every character, Ctrl+V works): ")}
             try:
-                Server(login).ask("ping")
+                login = reach(login)
                 break
             except ServerError as exc:
                 print(f"\n{exc}. That was the user \"{login['user']}\" and a password of "
@@ -462,7 +480,8 @@ def main() -> None:
                 sys.exit(f"That did not work: {refusal(exc) if isinstance(exc, urllib.error.HTTPError) else exc}\n"
                          "Nothing was saved.")
         save_login(login)
-        print("It works. The login is saved in the Windows Credential Manager.")
+        through = " through Soulbeet" if login["url"].endswith(VIA_SOULBEET) else ""
+        print(f"It works{through}. The login is saved in the Windows Credential Manager.")
         return
 
     login = load_login()
@@ -475,7 +494,8 @@ def main() -> None:
     print("Working. Press Ctrl+C or close this window to stop.\n", flush=True)
     try:
         work(Server(login), journal, Timer(), OUT, args.limit, args.hours, args.rest, args.again)
-        print("\nFinished.")
+        new = len(journal.done) > before or args.again
+        print("\nFinished." if new else "\nNothing new on the server: every song was looked at before. Look again: run --again")
     except KeyboardInterrupt:
         print("\nStopped. The next run goes on from here.")
     except (ServerError, OSError) as exc:
